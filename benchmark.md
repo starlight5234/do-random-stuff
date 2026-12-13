@@ -1,184 +1,531 @@
 
-# JDBC Fetch Size vs Default Fetching: Understanding Memory Consumption
+# PostgreSQL JDBC Fetch Size Benchmark Analysis
 
-This experiment demonstrates one of the most important differences in JDBC: **buffering an entire result set versus fetching rows incrementally from PostgreSQL.**
+## 1. Introduction
 
-## 1. Comparing the Results
+This benchmark investigates how PostgreSQL JDBC handles large result sets and how `autoCommit` and `fetchSize` affect:
 
-The following measurements were obtained while fetching 1 million rows from PostgreSQL.
+- Java heap memory consumption.
+- Query execution time.
+- Total result-reading time.
+- Network round trips.
+- Overall JDBC performance.
 
-All memory values are shown in MiB (1 MiB = 1,048,576 bytes).
+The experiment uses a PostgreSQL Docker container containing **1 million user records**.
 
-| Measurement | Default Fetching | Fetch Size 1000 |
-|---|---:|---:|
-| Before Query | 1.76 MiB | 1.76 MiB |
-| After Execute | 255.97 MiB | 3.64 MiB |
-| After Full Read | 255.98 MiB | 3.42 MiB |
-| Rows Read | 1,000,000 | 1,000,000 |
+The query used throughout the experiment is:
 
-### Key Observation
+```sql
+SELECT * FROM users;
+```
 
-- Default fetching: approximately 256 MiB.
-- Fetch size 1000: approximately 3.64 MiB.
-- Difference: approximately 70 times less heap usage at the after-execute measurement.
+The objective is to identify a fetch-size configuration that provides a good balance between memory consumption and query throughput.
 
-## 2. Why Does This Happen?
+---
 
-### Scenario A: Default JDBC Fetching
+## 2. Benchmark Configuration
+
+The following combinations were tested:
+
+| AutoCommit | Fetch Sizes |
+|---|---|
+| true | 0, 100, 1,000, 10,000, 50,000 |
+| false | 0, 100, 1,000, 10,000, 50,000 |
+
+Each combination was executed three times, preceded by one warm-up execution.
+
+This resulted in:
+
+- 10 configurations.
+- 1 warm-up execution per configuration.
+- 3 measured executions per configuration.
+- 30 measured executions in total.
+- 1 million rows processed per execution.
+
+### Metrics collected
+
+For every execution, the benchmark collected:
+
+1. Heap memory before query execution.
+2. Heap memory immediately after `executeQuery()`.
+3. Heap memory after reading all records.
+4. Time taken by `executeQuery()`.
+5. Total time taken to execute and consume the ResultSet.
+6. Total number of rows processed.
+
+---
+
+## 3. Benchmark Results
+
+The following table shows the average results across three measured executions.
+
+Memory values are expressed in MiB.
+
+| AutoCommit | Fetch Size | Heap After Execute | Heap After Full Read | Execute Time | Total Time |
+|---|---:|---:|---:|---:|---:|
+| true | 0 | 255.91 | 255.91 | 1,141 ms | 1,307 ms |
+| true | 100 | 255.96 | 255.96 | 1,116 ms | 1,268 ms |
+| true | 1,000 | 256.08 | 256.08 | 1,089 ms | 1,242 ms |
+| true | 10,000 | 255.95 | 255.95 | 1,153 ms | 1,304 ms |
+| true | 50,000 | 255.91 | 255.91 | 1,059 ms | 1,208 ms |
+| false | 0 | 255.91 | 255.91 | 1,065 ms | 1,218 ms |
+| false | 100 | 3.52 | 3.50 | 1 ms | 6,873 ms |
+| false | 1,000 | 3.74 | 3.50 | 2 ms | 1,550 ms |
+| false | 10,000 | 5.99 | 3.50 | 12 ms | 1,055 ms |
+| false | 50,000 | 16.11 | 3.50 | 55 ms | 1,085 ms |
+
+All configurations successfully processed exactly 1,000,000 records.
+
+---
+
+## 4. Understanding the Role of AutoCommit
+
+One of the most important observations is that `autoCommit` determines whether PostgreSQL JDBC can use server-side cursors for incremental result retrieval.
+
+### Scenario A: AutoCommit Enabled
+
+```java
+conn.setAutoCommit(true);
+stmt.setFetchSize(10000);
+```
+
+The driver generally retrieves and buffers the entire result set.
+
+Changing the fetch size does not provide the expected incremental fetching behavior.
+
+This is evident from the benchmark:
+
+| Fetch Size | Heap After Execute |
+|---:|---:|
+| 0 | 255.91 MiB |
+| 100 | 255.96 MiB |
+| 1,000 | 256.08 MiB |
+| 10,000 | 255.95 MiB |
+| 50,000 | 255.91 MiB |
+
+Regardless of the configured fetch size, the driver buffers approximately 256 MiB of data.
+
+### Scenario B: AutoCommit Disabled
+
+```java
+conn.setAutoCommit(false);
+stmt.setFetchSize(10000);
+```
+
+The driver can use server-side cursors to retrieve records incrementally.
+
+Instead of buffering the entire million-row result set, it retrieves smaller batches.
+
+This dramatically reduces client-side heap consumption.
+
+| Fetch Size | Heap After Execute |
+|---:|---:|
+| 100 | 3.52 MiB |
+| 1,000 | 3.74 MiB |
+| 10,000 | 5.99 MiB |
+| 50,000 | 16.11 MiB |
+
+The larger the fetch size, the more rows can be buffered at a time.
+
+This explains why heap consumption increases with fetch size when cursor-based fetching is active.
+
+### Important JDBC Conditions
+
+For PostgreSQL JDBC cursor-based fetching, the relevant conditions generally include:
+
+- AutoCommit must be disabled.
+- Fetch size must be greater than zero.
+- ResultSet must be forward-only.
+- ResultSet must be read-only.
+
+If these conditions are not satisfied, the driver generally falls back to buffering the complete result set.
+
+---
+
+## 5. Understanding the Performance Trade-off
+
+The benchmark reveals an interesting relationship between fetch size, memory consumption and execution time.
+
+Consider the results with AutoCommit disabled:
+
+| Fetch Size | Heap After Execute | Total Time |
+|---:|---:|---:|
+| 100 | 3.52 MiB | 6,873 ms |
+| 1,000 | 3.74 MiB | 1,550 ms |
+| 10,000 | 5.99 MiB | 1,055 ms |
+| 50,000 | 16.11 MiB | 1,085 ms |
+
+### Fetch Size = 100
+
+The driver retrieves approximately 100 records per batch.
+
+For one million records, this means approximately 10,000 fetch batches.
+
+This results in many more network round trips and significantly increases total execution time.
+
+However, memory consumption remains very low.
+
+### Fetch Size = 1,000
+
+The number of fetch batches decreases to approximately 1,000.
+
+Memory consumption remains low, while performance improves considerably.
+
+### Fetch Size = 10,000
+
+The driver retrieves approximately 10,000 records per batch.
+
+This means approximately 100 fetch batches.
+
+The benchmark shows:
+
+- Heap after execute: approximately 5.99 MiB.
+- Total reading time: approximately 1,055 ms.
+
+This was the fastest configuration in the initial benchmark.
+
+### Fetch Size = 50,000
+
+The driver retrieves approximately 50,000 records per batch.
+
+This reduces the number of fetch operations to approximately 20.
+
+However, memory consumption increases to approximately 16.11 MiB.
+
+Interestingly, total execution time is slightly worse than fetch size 10,000.
+
+This suggests that increasing fetch size indefinitely does not necessarily improve performance.
+
+---
+
+## 6. Why Is Execute Time So Small With Cursor-Based Fetching?
 
 Consider the following code:
 
 ```java
-ResultSet rs = stmt.executeQuery("SELECT * FROM users");
+ResultSet rs = stmt.executeQuery(
+    "SELECT * FROM users"
+);
 ```
 
-By default, the PostgreSQL JDBC driver uses a fetch size of zero.
+With cursor-based fetching, `executeQuery()` primarily establishes the query and retrieves the initial batch.
 
-This effectively means:
+It does not necessarily retrieve all one million records before returning.
 
-1. Java sends the SQL query to PostgreSQL.
-2. PostgreSQL executes the query.
-3. PostgreSQL sends the result rows.
-4. The JDBC driver retrieves and buffers the entire result set.
-5. `executeQuery()` returns the ResultSet.
-6. The application starts iterating through the rows.
-
-The important part is step 4.
-
-By the time this line executes:
+The remaining records are retrieved while iterating:
 
 ```java
-long afterExec = usedHBytes();
+while (rs.next()) {
+    count++;
+}
 ```
 
-The driver has already buffered the million rows.
+This explains the benchmark results:
 
-That's why approximately 256 MiB is consumed immediately after query execution.
+| Fetch Size | Execute Time | Total Time |
+|---:|---:|---:|
+| 100 | 1 ms | 6,873 ms |
+| 1,000 | 2 ms | 1,550 ms |
+| 10,000 | 12 ms | 1,055 ms |
+| 50,000 | 55 ms | 1,085 ms |
 
-### Scenario B: Cursor-Based Fetching
+As fetch size increases, more data is retrieved during the initial execution.
 
-Now consider:
+However, fewer subsequent fetch operations are required.
 
-```java
-conn.setAutoCommit(false);
-stmt.setFetchSize(1000);
-```
+**Important:** Execute time alone is not a reliable measure of query performance when cursor-based fetching is enabled.
 
-The behavior changes:
+Total time to consume the entire ResultSet is a more meaningful measurement.
 
-1. Java starts a transaction.
-2. Java sends the SQL query.
-3. PostgreSQL creates a cursor-backed result retrieval mechanism.
-4. JDBC retrieves approximately 1,000 rows at a time.
-5. The application processes those rows.
-6. JDBC fetches another batch when necessary.
+---
 
-Instead of buffering all one million records, the driver maintains a much smaller working set.
+## 7. Why Does Fetch Size 0 Behave Differently?
 
-That's why heap consumption stays around 3–4 MiB.
-
-## 3. Why Do We Need `autoCommit=false`?
-
-The PostgreSQL JDBC driver uses server-side cursors for incremental fetching.
-
-These cursors require an active transaction.
-
-When autocommit is enabled, each SQL statement is committed automatically. The driver cannot use the same cursor-based fetching mechanism across multiple fetch operations.
-
-Therefore:
+One interesting result is:
 
 ```java
 conn.setAutoCommit(false);
+stmt.setFetchSize(0);
 ```
 
-allows the driver to maintain a transaction while retrieving batches.
+Despite disabling autocommit, the driver still buffers the entire result set.
 
-Remember to commit or roll back when you're done.
+This is expected.
 
-## 4. Why Is Memory After Full Read Almost Unchanged?
+A fetch size of zero indicates that the driver should retrieve the complete result set rather than use incremental cursor fetching.
 
-Consider the results:
+Therefore, both settings are important:
 
-| | After Execute | After Full Read |
-|---|---:|---:|
-| Default | 268,416,448 bytes | 268,426,576 bytes |
-| Fetch Size 1000 | 3,816,272 bytes | 3,583,600 bytes |
+```java
+conn.setAutoCommit(false);
+stmt.setFetchSize(10000);
+```
 
-In the default case, the data was already buffered before iteration started.
+Disabling autocommit alone is not sufficient.
 
-In the cursor-based case, batches are fetched and processed incrementally. Previous batches can become eligible for garbage collection.
+---
 
-This explains why reading all one million records doesn't necessarily increase the final heap measurement.
+## 8. Understanding Memory Consumption After Full Read
 
-However, these are memory snapshots, not peak memory measurements.
+Consider this result:
 
-## 5. Experiment: Compare Different Fetch Sizes
+| Fetch Size | After Execute | After Full Read |
+|---:|---:|---:|
+| 1,000 | 3.74 MiB | 3.50 MiB |
+| 10,000 | 5.99 MiB | 3.50 MiB |
+| 50,000 | 16.11 MiB | 3.50 MiB |
 
-Keep `autoCommit=false` and change only the fetch size.
+Why does memory decrease after reading all records?
 
-Try the following configurations:
+Initially, the JDBC driver has buffered a batch of records.
+
+As the application iterates through the ResultSet, previously consumed records can become eligible for garbage collection.
+
+Once all records have been consumed, temporary objects can be reclaimed.
+
+This explains why the heap measurement after full reading can be lower than the measurement immediately after query execution.
+
+### Important Measurement Limitation
+
+The benchmark uses:
+
+```java
+System.gc();
+
+return ManagementFactory
+    .getMemoryMXBean()
+    .getHeapMemoryUsage()
+    .getUsed();
+```
+
+There are two limitations:
+
+1. `System.gc()` is only a request. It does not guarantee that garbage collection has completed.
+2. `getUsed()` measures current heap occupancy, not peak heap consumption.
+
+Therefore, these measurements should be interpreted as approximate retained heap usage rather than actual peak memory usage.
+
+For accurate peak-memory analysis, Java Flight Recorder or a profiler should be used.
+
+---
+
+## 9. Visualizing the Architecture
+
+### AutoCommit Enabled
+
+The general behavior is:
+
+```text
+Java Application
+       |
+       | SELECT * FROM users
+       v
+PostgreSQL
+       |
+       | Returns complete result set
+       v
+JDBC Driver
+       |
+       | Buffers approximately 1 million rows
+       v
+Java Heap
+       |
+       | Approximately 256 MiB
+       v
+Application processes records
+```
+
+### AutoCommit Disabled + Fetch Size 10,000
+
+The general behavior is:
+
+```text
+Java Application
+       |
+       | Active transaction
+       v
+PostgreSQL
+       |
+       | Server-side cursor
+       v
+JDBC Driver
+       |
+       | Fetch approximately 10,000 rows
+       v
+Java Application
+       |
+       | Process current batch
+       v
+Next batch retrieved
+       |
+       | Repeat until all records are consumed
+       v
+ResultSet completed
+```
+
+---
+
+## 10. Initial Benchmark Conclusion
+
+The initial benchmark demonstrates three important principles.
+
+### 1. AutoCommit
+
+Disabling autocommit allows PostgreSQL JDBC to use server-side cursors for incremental fetching.
+
+### 2. Fetch Size
+
+Fetch size controls the approximate number of rows retrieved per batch when cursor-based fetching is active.
+
+### 3. Memory and Throughput Trade-off
+
+Smaller fetch sizes reduce client-side buffering but can introduce additional network round trips.
+
+Larger fetch sizes increase memory consumption but can reduce the number of fetch operations.
+
+The objective is to identify a fetch size that provides the best balance between memory consumption and throughput.
+
+### Current Best Configuration
+
+Based on the initial benchmark:
+
+```java
+conn.setAutoCommit(false);
+stmt.setFetchSize(10000);
+```
+
+Results:
+
+| Metric | Value |
+|---|---:|
+| Records | 1,000,000 |
+| Heap after execute | ~5.99 MiB |
+| Heap after full read | ~3.50 MiB |
+| Average total time | ~1,055 ms |
+
+This configuration currently provides the best observed balance between memory consumption and execution time.
+
+However, three measured runs are not sufficient to establish a definitive winner.
+
+---
+
+## 11. Next Experiment: Find the Optimal Fetch Size
+
+The next experiment should focus on fetch sizes around the current best result.
+
+Keep:
+
+```java
+conn.setAutoCommit(false);
+```
+
+Test the following fetch sizes:
 
 | Experiment | Fetch Size |
 |---|---:|
-| 1 | 100 |
-| 2 | 1,000 |
-| 3 | 10,000 |
-| 4 | 50,000 |
-| 5 | 0 (default) |
+| 1 | 2,000 |
+| 2 | 3,000 |
+| 3 | 5,000 |
+| 4 | 8,000 |
+| 5 | 10,000 |
+| 6 | 12,000 |
+| 7 | 15,000 |
+| 8 | 20,000 |
+| 9 | 30,000 |
 
-Java configuration:
+For each configuration:
 
-```java
-conn.setAutoCommit(false);
-stmt.setFetchSize(1000);
+- Run two warm-up executions.
+- Run five measured executions.
+- Record heap after execute.
+- Record heap after full read.
+- Record execute time.
+- Record total consumption time.
+- Verify that exactly one million records were processed.
+
+### What Are We Trying to Discover?
+
+We want to determine:
+
+1. At what point does increasing fetch size stop improving throughput?
+2. How much additional heap is consumed when fetch size increases?
+3. Which configuration provides the best memory/performance trade-off?
+4. Is the performance difference consistent across repeated executions?
+
+The next experiment should also randomize test order where practical to reduce the influence of database caching and system load.
+
+---
+
+## 12. Improving Benchmark Accuracy
+
+The current benchmark is useful for understanding JDBC behavior, but further improvements are needed for rigorous performance analysis.
+
+### A. Use Java Flight Recorder
+
+Capture:
+
+- Peak heap usage.
+- Garbage collection frequency.
+- Garbage collection pause times.
+- Allocation rate.
+- Object allocation patterns.
+
+### B. Measure Throughput
+
+Calculate:
+
+```text
+Throughput = Total Records / Total Reading Time
 ```
 
-Record these three measurements for every experiment:
+For example, processing one million rows in approximately 1.055 seconds gives:
 
-- Heap after `executeQuery()`.
-- Heap after reading all rows.
-- Total execution time.
+```text
+1,000,000 / 1.055
+= approximately 947,867 rows/second
+```
 
-Also, use the same JVM heap configuration for every run.
+This is an approximate application-level consumption rate, not pure PostgreSQL server throughput.
 
-### What Are We Trying to Understand?
+### C. Repeat Measurements
 
-Fetch size introduces a trade-off:
+Three runs are a useful starting point, but more runs provide better statistical confidence.
 
-- Smaller fetch size means less client-side buffering but more network round trips.
-- Larger fetch size means more client-side buffering but potentially fewer network round trips.
+Use at least five measured executions for the next experiment.
 
-The optimal fetch size depends on the application, network latency, row size and available memory.
+Compare averages and medians rather than relying on one execution.
 
-## 6. An Important Distinction: Heap Memory vs Total Memory
+### D. Keep the Environment Consistent
 
-This experiment measures Java heap memory, not total memory consumption.
+For meaningful comparisons:
 
-Even with `fetchSize=1000`:
+- Use the same JVM heap configuration.
+- Use the same PostgreSQL dataset.
+- Avoid other heavy applications during testing.
+- Keep the SQL query unchanged.
+- Keep the JDBC driver version unchanged.
+- Account for JVM warm-up.
+- Account for database caching.
 
-- PostgreSQL still executes the query.
-- PostgreSQL maintains its own cursor and query state.
-- JDBC maintains network and result buffers.
-- The JVM uses non-heap memory as well.
+---
 
-Therefore, we should not conclude that the entire database query consumes only 3.6 MiB.
+## 13. Final Takeaway
 
-## 7. Final Takeaway
+The experiment demonstrates why JDBC fetch size and transaction management matter when processing large database result sets.
 
-You have demonstrated why fetching a million rows into application memory is often a bad idea.
+Fetching one million records does not necessarily mean keeping one million records in Java heap memory simultaneously.
 
-JDBC fetch size allows you to trade additional network round trips for significantly lower client-side memory consumption.
+With PostgreSQL JDBC server-side cursor fetching, records can be retrieved incrementally.
 
-This is particularly useful when building:
+The initial experiment shows that:
 
-- Large-data exports.
-- ETL pipelines.
-- Reporting applications.
-- Batch-processing systems.
-- Data migration utilities.
+- Default fetching consumed approximately 256 MiB of measured heap.
+- Cursor-based fetching with a batch size of 1,000 consumed approximately 3.74 MiB.
+- Cursor-based fetching with a batch size of 10,000 consumed approximately 5.99 MiB.
+- Fetch size 10,000 produced the fastest average total reading time in this experiment.
 
 **The key lesson:**
 
-Fetching one million rows does not necessarily mean storing one million rows in Java heap memory simultaneously.
+The optimal JDBC fetch size is not necessarily the smallest or largest possible value. It is the value that provides the best balance between client-side memory consumption, network overhead and overall throughput.
 
-With appropriate JDBC fetch configuration, applications can process large result sets incrementally and maintain a much smaller memory footprint.
+The next benchmark will help identify that balance more precisely.
